@@ -142,8 +142,8 @@ try {
   })()`);
   const geometry = await readGeometry();
   assert(geometry.width > 0, 'A real shape must be on the canvas');
-  const mouse = (type, x, y, buttons = 0) => cdp.send('Input.dispatchMouseEvent', {
-    type, x, y, button: type === 'mouseMoved' && buttons === 0 ? 'none' : 'left', buttons, clickCount: type === 'mouseMoved' ? 0 : 1,
+  const mouse = (type, x, y, buttons = 0, modifiers = 0) => cdp.send('Input.dispatchMouseEvent', {
+    type, x, y, modifiers, button: type === 'mouseMoved' && buttons === 0 ? 'none' : 'left', buttons, clickCount: type === 'mouseMoved' ? 0 : 1,
   });
   await test('hover paints only the overlay', async () => {
     await mouse('mouseMoved', geometry.x - 45, geometry.y - 45);
@@ -222,6 +222,60 @@ try {
       assert.equal(await evaluate('window.__editorSmoke.commits'), before + (cancelled ? 0 : 1));
     });
   }
+  await test('Alt-click cycles covered objects and Alt-drag moves only the object underneath', async () => {
+    const backId = await evaluate('Object.keys(window.__editorSmoke.document.nodes)[0]');
+    const backFrame = await evaluate(`window.__editorSmoke.document.layout.overrides[${JSON.stringify(backId)}]`);
+    await evaluate(`document.querySelector('[title="Show contextual panel"]')?.click()`);
+    await settle();
+    const rename = async (label) => {
+      await evaluate(`(() => {
+        const input = document.querySelector('.oc-inspector textarea');
+        input.focus(); input.value = ${JSON.stringify(label)}; input.blur();
+      })()`);
+      await settle();
+    };
+    await rename('Covered object');
+    await evaluate('document.querySelector("[data-shape-entry=\\"flowchart.process\\"]").click()');
+    await settle();
+    await rename('Front object');
+    const frontId = await evaluate('Object.keys(window.__editorSmoke.document.nodes).at(-1)');
+    for (const [field, value] of Object.entries({ X: backFrame.x, Y: backFrame.y, W: backFrame.width, H: backFrame.height })) {
+      await evaluate(`(() => {
+        const input = [...document.querySelectorAll('.oc-inspector .oc-field')].find((field) => field.querySelector('span')?.textContent === ${JSON.stringify(field)}).querySelector('input');
+        input.focus(); input.value = ${JSON.stringify(String(value))}; input.blur();
+      })()`);
+      await settle();
+    }
+    const geometry = await readGeometry();
+    const x = geometry.x + geometry.width / 2;
+    const y = geometry.y + geometry.height / 2;
+    const before = await evaluate('window.__editorSmoke.commits');
+    const click = async (modifiers) => {
+      await mouse('mousePressed', x, y, 1, modifiers);
+      await mouse('mouseReleased', x, y, 0, modifiers);
+      await settle();
+    };
+    for (const label of ['Covered object', 'Front object', 'Covered object']) {
+      await click(1);
+      assert.equal(await evaluate("document.querySelector('.oc-inspector textarea').value"), label);
+      assert.equal(await evaluate("Boolean(document.querySelector('.oc-text-editor'))"), false);
+    }
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, modifiers: 1, clickCount: 2 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, modifiers: 1, clickCount: 2 });
+    await settle();
+    assert.equal(await evaluate("Boolean(document.querySelector('.oc-text-editor'))"), false);
+    await click(0);
+    assert.equal(await evaluate("document.querySelector('.oc-inspector textarea').value"), 'Front object');
+    assert.equal(await evaluate('window.__editorSmoke.commits'), before);
+    const frontFrame = await evaluate(`window.__editorSmoke.document.layout.overrides[${JSON.stringify(frontId)}]`);
+    await mouse('mousePressed', x, y, 1, 1);
+    await mouse('mouseMoved', x + 60, y + 40, 1, 1);
+    await mouse('mouseReleased', x + 60, y + 40, 0, 1);
+    await settle();
+    assert.equal(await evaluate('window.__editorSmoke.commits'), before + 1);
+    assert.deepEqual(await evaluate(`window.__editorSmoke.document.layout.overrides[${JSON.stringify(frontId)}]`), frontFrame);
+    assert.notEqual(await evaluate(`window.__editorSmoke.document.layout.overrides[${JSON.stringify(backId)}].x`), backFrame.x);
+  });
   await test('cutting pasted shapes and connectors removes them together', async () => {
     await evaluate(`document.querySelector('[title="Open templates"]').click()`);
     await waitFor(() => evaluate(`Boolean(document.querySelector('[data-template-id="flowchart"]'))`), 'flowchart template');

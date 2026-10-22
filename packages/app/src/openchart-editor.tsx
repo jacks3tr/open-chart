@@ -3018,7 +3018,7 @@ function CanvasStage({
         }
       }
     }
-    if (tool === 'select' && hoveredNodeId !== null) {
+    if (tool === 'select' && hoveredNodeId !== null && !event.altKey) {
       const port = connectorPortAt(
         items,
         point,
@@ -3064,9 +3064,10 @@ function CanvasStage({
         return;
       }
     }
-    let nextSelection = selectAt(selection, items, point, { toggle: event.shiftKey });
+    const selectionOptions = { toggle: event.shiftKey && !event.altKey, cycle: event.altKey };
+    let nextSelection = selectAt(selection, items, point, selectionOptions);
     if (nextSelection.selectedIds.length === 0 && selection.scopeId !== null) {
-      nextSelection = selectAt(createSelectionState(), items, point, { toggle: event.shiftKey });
+      nextSelection = selectAt(createSelectionState(), items, point, selectionOptions);
     }
     if (nextSelection.selectedIds.length === 0) {
       const connector = connectors.find((item) => edgeLabelAt(document, item, point, 16 / camera.zoom))
@@ -3337,7 +3338,7 @@ function CanvasStage({
   };
 
   const handleDoubleClick = (event: ReactPointerEvent<HTMLCanvasElement>): void => {
-    if (tool === 'connector') {
+    if (tool === 'connector' || event.altKey) {
       return;
     }
     const point = worldPoint(event, camera);

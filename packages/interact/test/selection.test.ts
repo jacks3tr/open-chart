@@ -42,6 +42,38 @@ const items = [
 ] as const satisfies readonly SelectableItem[];
 
 describe('selection state', () => {
+  test('cycles overlapping objects from front to back and wraps without changing paint order', () => {
+    const stack = ['back', 'middle', 'front'].map((id, paintOrder) => ({
+      id, paintOrder, kind: 'node' as const,
+      bounds: { x: 0, y: 0, width: 40, height: 40 },
+    }));
+    const before = structuredClone(stack);
+    let state = createSelectionState();
+    for (const id of ['front', 'middle', 'back', 'front']) {
+      state = selectAt(state, stack, { x: 20, y: 20 }, { cycle: true });
+      expect(state.selectedIds).toEqual([id]);
+    }
+    state = selectAt(state, stack, { x: 20, y: 20 }, { cycle: true });
+    expect(selectAt(state, stack, { x: 20, y: 20 }).selectedIds).toEqual(['front']);
+    expect(selectAt(state, stack, { x: 100, y: 100 }, { cycle: true }).selectedIds).toEqual([]);
+    expect(stack).toEqual(before);
+  });
+
+  test('cycling respects group scope and excludes hidden and locked objects', () => {
+    const stack: SelectableItem[] = [
+      { ...items[2], id: 'back', paintOrder: 1 },
+      { ...items[2], id: 'front', paintOrder: 2 },
+      { ...items[2], id: 'locked', paintOrder: 3, locked: true },
+      { ...items[2], id: 'hidden', paintOrder: 4, hidden: true },
+      { ...items[0], id: 'outside', paintOrder: 5 },
+    ];
+    let state = createSelectionState('systems');
+    for (const id of ['front', 'back', 'front']) {
+      state = selectAt(state, stack, { x: 15, y: 15 }, { cycle: true });
+      expect(state).toEqual({ scopeId: 'systems', selectedIds: [id] });
+    }
+  });
+
   test('applies root and drilled selection semantics deterministically', () => {
     let state = createSelectionState();
 

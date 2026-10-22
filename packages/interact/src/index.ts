@@ -34,6 +34,7 @@ export interface SelectionState {
 export interface PointSelectionOptions {
   readonly toggle?: boolean;
   readonly descend?: boolean;
+  readonly cycle?: boolean;
 }
 
 export interface TransformFrame extends InteractionRect {
@@ -291,9 +292,13 @@ export function selectAt(
 ): SelectionState {
   validatePoint(point, 'Selection point');
   const eligible = eligibleItems(state, items);
-  const hit = eligible.findLast((item) =>
+  const hits = eligible.filter((item) =>
     containsPoint(normalizeRect(item.bounds, `Selectable item ${JSON.stringify(item.id)} bounds`), point),
   );
+  const currentIndex = options.cycle && state.selectedIds.length === 1
+    ? hits.findIndex((item) => item.id === state.selectedIds[0])
+    : -1;
+  const hit = hits[currentIndex < 0 ? hits.length - 1 : (currentIndex - 1 + hits.length) % hits.length];
   const current = new Set(
     state.selectedIds.filter((id) => eligible.some((item) => item.id === id)),
   );
