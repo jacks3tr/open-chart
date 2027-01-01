@@ -4,6 +4,8 @@ export function createBlankInitialDocument(document: OpenChartDocument): OpenCha
   return {
     ...document,
     title: 'Untitled diagram',
+    pages: Object.fromEntries(Object.entries(document.pages)
+      .map(([id, page], index) => [id, { ...page, name: `Page ${index + 1}` }])),
     rev: 0,
     nodes: {},
     ports: {},

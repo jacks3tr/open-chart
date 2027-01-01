@@ -64,6 +64,7 @@ This command builds the executable without an installer bundle.
 | Start with useful examples | Five templates with editable headings and presentation layouts |
 | Use diagram notation | Flowchart, BPMN, UML, ERD, network, integration, and cloud symbols; 5,000+ searchable shapes and icons |
 | Refine the layout | Alignment, distribution, pinned positions, and routed connectors |
+| Recover unsaved work | A local copy is kept until you save, and offered again after a crash |
 | Preview a Beauty Pass | Compare before and after, then apply one undoable edit |
 | Work with an agent | MCP and CLI mutations through the same document model |
 | Share the result | SVG, PNG, JPEG, PDF, PowerPoint, D2, and Mermaid exports |
