@@ -122,6 +122,14 @@ pub fn run() {
             }
         })
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            // The Paste button reads the system clipboard. Without this, WebView2 asks for permission first.
+            let window = app.config().app.windows.first().expect("main window is configured");
+            tauri::WebviewWindowBuilder::from_config(app, window)?
+                .enable_clipboard_access()
+                .build()?;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             read_document,
             write_document,
