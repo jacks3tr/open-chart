@@ -7,7 +7,6 @@ Start a diagram from a home-page card or replace the active editor page with a t
 - `templates.home` opens a template card, with category filters on the home page.
 - `templates.empty-canvas` opens the chooser from Start from template.
 - `templates.rail` opens the same chooser from the template rail.
-- `templates.file-dialog` opens the chooser from Templates in the file dialog.
 - `templates.replace` applies a starter or Blank canvas to the active page. Cancel preserves content, and undo restores the previous page.
 
 ## How to get to it (user POV)
@@ -15,7 +14,6 @@ Start a diagram from a home-page card or replace the active editor page with a t
 - On Diagrams, choose New diagram or a template card. Filter cards with All templates, Process, Architecture, or Data & networks.
 - In an empty editor, choose Start from template.
 - In any editor, choose the rail button titled Open templates.
-- Choose Export or the rail button titled Open file and export, then Templates.
 
 ## Driving it with CDP
 
@@ -24,7 +22,6 @@ Preconditions: Use a fresh `withApp` session. The default runner exercises `temp
 - Home entry. Run `await app.click('button', 'Process')`, then `await app.click('button.web-template:has(img[alt="Approval flowchart preview"])')`. The editor opens with title Approval flowchart and the matching active page tab.
 - Empty-canvas entry. Run `await app.click('button', 'New diagram')`, then `await app.click('button', 'Start from template')`. The dialog titled Choose a starting point appears.
 - Rail entry. From the editor, run `await app.click('[title="Open templates"]')`. The same dialog appears.
-- File-dialog entry. Run `await app.click('[aria-label="Export"]')`, then `await app.click('.oc-output-dialog button', 'Templates')`. The chooser replaces the file dialog.
 - Apply. Wait with `await app.wait('Boolean(document.querySelector("[data-template-id]"))')`, capture the chooser, then run `await app.click('[data-template-id="flowchart"]')`. Wait for the active page tab to read Approval flowchart. `await app.save('template')` must produce 10 nodes and 8 edges, including the node label Meets policy?. Capture the canvas.
 - Cancel. Save a baseline, open the chooser, and run `await app.click('[aria-label="Close template chooser"]')`. A second save must equal the baseline.
 - Clear. In the chooser, run `await app.click('.oc-blank-template button')`. The empty-canvas controls return. One `await app.click('[title="Undo (Ctrl+Z)"]')` restores the prior page content.

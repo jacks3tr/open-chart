@@ -8,9 +8,9 @@ import {
   type ChangeEvent,
   type CSSProperties,
   type DragEvent as ReactDragEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
-  type WheelEvent as ReactWheelEvent,
 } from 'react';
 import arrowClockwiseIcon from '@phosphor-icons/core/regular/arrow-clockwise.svg';
 import arrowCounterClockwiseIcon from '@phosphor-icons/core/regular/arrow-counter-clockwise.svg';
@@ -59,6 +59,7 @@ import {
   createTransformTransaction,
   enterSelectionScope,
   exitSelectionScope,
+  parseClipboardPayload,
   resizeSelection,
   resolveShortcut,
   rotateSelection,
@@ -146,11 +147,17 @@ import {
 } from './selection-styling.js';
 import type { StarterTemplateDefinition, StarterTemplateId } from './starter-templates.js';
 import { createBlankInitialDocument } from './initial-document.js';
+import { ContextMenu, type ContextMenuCommand } from './context-menu.js';
+import { RecoveryNotice, useRecoverySnapshot } from './recovery.js';
+import { deleteRecovery } from './recovery-store.js';
 
 export interface OpenChartEditorProps {
   readonly initialDocument: OpenChartDocument;
   readonly initialFilename?: string;
   readonly initialShapeCatalog?: LoadedShapeCatalog;
+  /** Set when the initial document is recovered work that has never been saved. */
+  readonly recoveryId?: string;
+  readonly onHome?: () => void;
 }
 
 type EditorTool = 'select' | 'connector' | 'pan' | 'lasso';
@@ -200,7 +207,7 @@ export interface EditorPreferences {
   readonly favoriteShapes: readonly CatalogShapeRef[];
 }
 
-interface EditorCamera {
+export interface EditorCamera {
   readonly x: number;
   readonly y: number;
   readonly zoom: number;
@@ -414,7 +421,7 @@ function validCatalogShapeRef(value: unknown): CatalogShapeRef | undefined {
   return { libraryId: candidate.libraryId, entryId: candidate.entryId };
 }
 
-export function documentDecorativeLibraryIds(document: OpenChartDocument): readonly string[] {
+export function documentDecorativeLibraryIds(document: Pick<OpenChartDocument, 'nodes'>): readonly string[] {
   return [...new Set(Object.values(document.nodes).flatMap((node) => {
     const shape = node.data.shape;
     if (shape === null || typeof shape !== 'object' || Array.isArray(shape)) return [];
@@ -545,6 +552,10 @@ function CatalogShapePreview({
   const evaluated = evaluateShapeDefinition(resolved.definition);
   if (!evaluated.ok) {
     return <Icon src={shapesIcon} size={24} />;
+  }
+  if (evaluated.shape.geometry.every(({ fill, stroke }) =>
+    (fill === undefined || fill === 'none') && (stroke === undefined || stroke === 'none'))) {
+    return <Icon src={textIcon} size={24} />;
   }
   return (
     <svg viewBox={`-8 -8 ${width + 16} ${height + 16}`} aria-hidden="true">
@@ -1066,6 +1077,16 @@ function fitCameraBounds(bounds: CameraBounds, viewport: ViewportSize): EditorCa
   };
 }
 
+/** Zooms while keeping the world point under a screen position fixed. */
+export function zoomCameraAt(camera: EditorCamera, zoom: number, screen: InteractionPoint): EditorCamera {
+  const next = clamp(zoom, 0.1, 4);
+  return {
+    x: camera.x + screen.x / camera.zoom - screen.x / next,
+    y: camera.y + screen.y / camera.zoom - screen.y / next,
+    zoom: next,
+  };
+}
+
 function fitCamera(scene: SceneDescription, viewport: ViewportSize): EditorCamera {
   return fitCameraBounds(scene.contentBounds ?? scene.bounds, viewport);
 }
@@ -1095,7 +1116,7 @@ function isTokenPresetId(value: string | undefined): value is TokenPresetId {
 }
 
 function worldPoint(
-  event: ReactPointerEvent<HTMLCanvasElement>,
+  event: ReactMouseEvent<HTMLCanvasElement>,
   camera: EditorCamera,
 ): InteractionPoint {
   const rect = event.currentTarget.getBoundingClientRect();
@@ -2362,6 +2383,7 @@ interface CanvasStageProps {
   readonly onCommitTextEdit: () => void;
   readonly onCancelTextEdit: () => void;
   readonly onShapeDrop: (point: InteractionPoint) => void;
+  readonly onContextMenu: (client: InteractionPoint) => void;
   readonly shapeDragActive: boolean;
 }
 
@@ -2395,6 +2417,7 @@ function CanvasStage({
   onCommitTextEdit,
   onCancelTextEdit,
   onShapeDrop,
+  onContextMenu,
   shapeDragActive,
 }: CanvasStageProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -2873,6 +2896,23 @@ function CanvasStage({
     ],
   );
 
+  const selectionAt = (
+    point: InteractionPoint,
+    options: { readonly toggle?: boolean; readonly cycle?: boolean },
+    extendConnectors = false,
+  ): SelectionState => {
+    let next = selectAt(selection, items, point, options);
+    if (next.selectedIds.length === 0 && selection.scopeId !== null) {
+      next = selectAt(createSelectionState(), items, point, options);
+    }
+    if (next.selectedIds.length > 0) return next;
+    const connector = connectors.find((item) => edgeLabelAt(document, item, point, 16 / camera.zoom))
+      ?? connectorAt(connectors, point, 7 / camera.zoom);
+    return connector === undefined
+      ? next
+      : selectConnector(selection, document, connector.edgeId, extendConnectors);
+  };
+
   const handlePointerDown = (event: ReactPointerEvent<HTMLCanvasElement>): void => {
     if (event.button !== 0 && event.button !== 1) {
       return;
@@ -3065,22 +3105,7 @@ function CanvasStage({
       }
     }
     const selectionOptions = { toggle: event.shiftKey && !event.altKey, cycle: event.altKey };
-    let nextSelection = selectAt(selection, items, point, selectionOptions);
-    if (nextSelection.selectedIds.length === 0 && selection.scopeId !== null) {
-      nextSelection = selectAt(createSelectionState(), items, point, selectionOptions);
-    }
-    if (nextSelection.selectedIds.length === 0) {
-      const connector = connectors.find((item) => edgeLabelAt(document, item, point, 16 / camera.zoom))
-        ?? connectorAt(connectors, point, 7 / camera.zoom);
-      if (connector !== undefined) {
-        nextSelection = selectConnector(
-          selection,
-          document,
-          connector.edgeId,
-          event.shiftKey,
-        );
-      }
-    }
+    const nextSelection = selectionAt(point, selectionOptions, event.shiftKey);
     onSelectionChange(nextSelection);
     if (
       nextSelection.selectedIds.length > 0 &&
@@ -3313,28 +3338,53 @@ function CanvasStage({
     }
   };
 
-  const handleWheel = (event: ReactWheelEvent<HTMLCanvasElement>): void => {
+  const handleWheel = (event: WheelEvent): void => {
     event.preventDefault();
-    const rect = event.currentTarget.getBoundingClientRect();
-    if (event.ctrlKey || Math.abs(event.deltaY) > Math.abs(event.deltaX) * 2) {
-      const screen = { x: event.clientX - rect.left, y: event.clientY - rect.top };
-      const anchor = {
-        x: camera.x + screen.x / camera.zoom,
-        y: camera.y + screen.y / camera.zoom,
-      };
-      const zoom = clamp(camera.zoom * Math.exp(-event.deltaY * 0.0015), 0.1, 4);
-      onCameraChange({
-        x: anchor.x - screen.x / zoom,
-        y: anchor.y - screen.y / zoom,
-        zoom,
-      });
-    } else {
-      onCameraChange({
-        ...camera,
-        x: camera.x + event.deltaX / camera.zoom,
-        y: camera.y + event.deltaY / camera.zoom,
-      });
+    if (event.ctrlKey || event.metaKey) {
+      const rect = (event.currentTarget as HTMLCanvasElement).getBoundingClientRect();
+      // Mouse wheels report large steps and touchpad pinches small ones; the clamp suits both.
+      onCameraChange(zoomCameraAt(
+        camera,
+        camera.zoom * Math.exp(-clamp(event.deltaY, -50, 50) * 0.004),
+        { x: event.clientX - rect.left, y: event.clientY - rect.top },
+      ));
+      return;
     }
+    const sideways = event.shiftKey && event.deltaX === 0;
+    onCameraChange({
+      ...camera,
+      x: camera.x + (sideways ? event.deltaY : event.deltaX) / camera.zoom,
+      y: camera.y + (sideways ? 0 : event.deltaY) / camera.zoom,
+    });
+  };
+  const wheelHandler = useRef(handleWheel);
+  wheelHandler.current = handleWheel;
+  useEffect(() => {
+    const canvas = overlayRef.current;
+    if (canvas === null) return;
+    // React registers wheel listeners as passive, which would let the browser zoom the page too.
+    const listener = (event: WheelEvent): void => wheelHandler.current(event);
+    canvas.addEventListener('wheel', listener, { passive: false });
+    return () => canvas.removeEventListener('wheel', listener);
+  }, []);
+
+  const handleContextMenu = (event: ReactMouseEvent<HTMLCanvasElement>): void => {
+    event.preventDefault();
+    if (gestureRef.current !== null) return;
+    // The Menu key and Shift+F10 act on the current selection.
+    if ((event.nativeEvent as PointerEvent).pointerType !== '') {
+      const next = selectionAt(worldPoint(event, camera), {});
+      if (next.selectedIds.length === 0 || !next.selectedIds.every((id) => selection.selectedIds.includes(id))) {
+        onSelectionChange(next);
+      }
+      onContextMenu({ x: event.clientX, y: event.clientY });
+      return;
+    }
+    const rect = event.currentTarget.getBoundingClientRect();
+    const anchor = selectedBounds === undefined
+      ? { x: viewport.width / 2, y: viewport.height / 2 }
+      : screenPoint({ x: selectedBounds.x + selectedBounds.width / 2, y: selectedBounds.y + selectedBounds.height / 2 }, camera);
+    onContextMenu({ x: rect.left + anchor.x, y: rect.top + anchor.y });
   };
 
   const handleDoubleClick = (event: ReactPointerEvent<HTMLCanvasElement>): void => {
@@ -3469,7 +3519,7 @@ function CanvasStage({
           }
         }}
         onDoubleClick={handleDoubleClick}
-        onWheel={handleWheel}
+        onContextMenu={handleContextMenu}
       />
       {editing !== null && editStyle !== undefined ? (
         <textarea
@@ -3493,9 +3543,6 @@ function CanvasStage({
           autoFocus
         />
       ) : null}
-      <div className="oc-canvas-readout" aria-hidden="true">
-        <span>{Math.round(camera.zoom * 100)}%</span>
-      </div>
     </div>
   );
 }
@@ -3504,14 +3551,26 @@ function Icon({ src, size = 18 }: { readonly src: string; readonly size?: number
   return <img className="oc-icon" src={src} width={size} height={size} alt="" aria-hidden="true" draggable={false} />;
 }
 
-function OpenChartBrand() {
-  return (
-    <div className="oc-brand" role="img" aria-label="OpenChart">
+function OpenChartBrand({ onHome }: { readonly onHome: (() => void) | undefined }) {
+  const content = (
+    <>
       <img className="oc-brand-symbol" src="/openchart.svg" width="28" height="28" alt="" aria-hidden="true" />
       <span className="oc-brand-wordmark" aria-hidden="true">OpenChart</span>
-    </div>
+    </>
   );
+  return onHome === undefined
+    ? <div className="oc-brand" role="img" aria-label="OpenChart">{content}</div>
+    : <button type="button" className="oc-brand" aria-label="All diagrams" title="All diagrams" onClick={onHome}>{content}</button>;
 }
+
+interface StatusMessage {
+  readonly text: string;
+  readonly tone: 'info' | 'problem';
+  /** Distinguishes repeated messages so each one is shown again. */
+  readonly key: number;
+}
+
+const STATUS_DURATION_MS = { info: 4000, problem: 8000 } as const;
 
 function ToolIcon({ kind }: { readonly kind: EditorTool }) {
   const icons: Readonly<Record<EditorTool, string>> = {
@@ -3575,11 +3634,15 @@ interface BeautyPreview {
   readonly plan: BeautyPassPlan;
 }
 
-export function OpenChartEditor({ initialDocument, initialFilename, initialShapeCatalog }: OpenChartEditorProps) {
+export function OpenChartEditor({ initialDocument, initialFilename, initialShapeCatalog, recoveryId: initialRecoveryId, onHome }: OpenChartEditorProps) {
   const [engineRef] = useState(() => ({ current: new OperationEngine(initialDocument) }));
   const [document, setDocument] = useState(engineRef.current.document);
   const [documentPath, setDocumentPath] = useState<string>();
-  const [savedDocument, setSavedDocument] = useState(engineRef.current.document);
+  const [recoveryId, setRecoveryId] = useState(() => initialRecoveryId ?? makeUid());
+  // Recovered work has no saved version to compare with.
+  const [savedDocument, setSavedDocument] = useState<OpenChartDocument | null>(
+    initialRecoveryId === undefined ? engineRef.current.document : null,
+  );
   const [browserSaveName, setBrowserSaveName] = useState(initialFilename);
   const [activePageId, setActivePageId] = useState(
     () => orderedPages(initialDocument)[0]?.id ?? '',
@@ -3596,6 +3659,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
   const [shortcutQuery, setShortcutQuery] = useState('');
   const [preferences, setPreferences] = useState<EditorPreferences>(loadPreferences);
   const [outputOpen, setOutputOpen] = useState(false);
+  const [fileOpen, setFileOpen] = useState(false);
   const [preferencesOpen, setPreferencesOpen] = useState(false);
   const [templateOpen, setTemplateOpen] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
@@ -3611,9 +3675,23 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
   const [findQuery, setFindQuery] = useState('');
   const [findCursor, setFindCursor] = useState(-1);
   const [canvasNavigation, setCanvasNavigation] = useState(preferences.canvasNavigation);
+  const [contextMenu, setContextMenu] = useState<InteractionPoint | null>(null);
   const [linkEditor, setLinkEditor] = useState<{ readonly id: string; readonly value: string } | null>(null);
   const [editing, setEditing] = useState<TextEditState | null>(null);
-  const [status, setStatus] = useState('Ready');
+  const [status, setStatusMessage] = useState<StatusMessage>({ text: 'Ready', tone: 'info', key: 0 });
+  const [statusVisible, setStatusVisible] = useState(false);
+  const setStatus = useCallback((text: string): void => {
+    setStatusMessage((current) => ({ text, tone: 'info', key: current.key + 1 }));
+  }, []);
+  const reportProblem = useCallback((text: string): void => {
+    setStatusMessage((current) => ({ text, tone: 'problem', key: current.key + 1 }));
+  }, []);
+  useEffect(() => {
+    if (status.key === 0) return;
+    setStatusVisible(true);
+    const timer = window.setTimeout(() => setStatusVisible(false), STATUS_DURATION_MS[status.tone]);
+    return () => window.clearTimeout(timer);
+  }, [status]);
   const [layoutMode, setLayoutMode] = useState<LayoutMode>('layered');
   const [derivationBusy, setDerivationBusy] = useState(false);
   const [beautyOpen, setBeautyOpen] = useState(false);
@@ -3698,7 +3776,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
       if (!cancelled) setShapeCatalog(catalog);
     }).catch((error: unknown) => {
       if (!cancelled) {
-        setStatus(error instanceof Error ? error.message : 'Decorative icon catalog could not be loaded');
+        reportProblem(error instanceof Error ? error.message : 'Decorative icon catalog could not be loaded');
       }
     });
     return () => { cancelled = true; };
@@ -3720,7 +3798,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
       if (!cancelled) setStarterTemplateModule(templates);
     }).catch((error: unknown) => {
       if (!cancelled) {
-        setStatus(error instanceof Error ? error.message : 'Starter templates could not be loaded');
+        reportProblem(error instanceof Error ? error.message : 'Starter templates could not be loaded');
       }
     });
     return () => { cancelled = true; };
@@ -3751,18 +3829,24 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
     setStatus,
   });
   const liveSession = liveSessionRef.current;
-  const documentDirty = useMemo(() => document !== savedDocument && (
+  const documentDirty = useMemo(() => savedDocument === null || (document !== savedDocument && (
     document.rev !== savedDocument.rev || JSON.stringify(document) !== JSON.stringify(savedDocument)
-  ), [document, savedDocument]);
+  )), [document, savedDocument]);
+  useRecoverySnapshot(recoveryId, document, documentDirty, reportProblem);
+  const recoveryIdRef = useRef(recoveryId);
+  recoveryIdRef.current = recoveryId;
   const dirtyRef = useRef(documentDirty);
   dirtyRef.current = documentDirty;
   useEffect(() => {
     if (desktopRuntime) {
       let disposed = false;
       let unlisten: (() => void) | undefined;
-      void guardDesktopClose(() => dirtyRef.current).then((stop) => {
+      void guardDesktopClose(
+        () => dirtyRef.current,
+        () => deleteRecovery(recoveryIdRef.current),
+      ).then((stop) => {
         if (disposed) stop(); else unlisten = stop;
-      }).catch((error: unknown) => setStatus(`Close protection unavailable: ${String(error)}`));
+      }).catch((error: unknown) => reportProblem(`Close protection unavailable: ${String(error)}`));
       return () => { disposed = true; unlisten?.(); };
     }
     const beforeUnload = (event: BeforeUnloadEvent): void => {
@@ -3877,7 +3961,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
     ): boolean => {
       const result = liveSession.applyLocal(envelope);
       if (!result.ok) {
-        setStatus(result.diagnostics[0]?.message ?? 'The edit could not be applied');
+        reportProblem(result.diagnostics[0]?.message ?? 'The edit could not be applied');
         return false;
       }
       if (nextSelection !== undefined) {
@@ -3960,7 +4044,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
       }, { signal: controller.signal });
       if (derivationRef.current !== controller) return;
       if (engineRef.current !== sourceEngine || sourceEngine.document !== document) {
-        setStatus('Layout discarded because the document changed');
+        reportProblem('Layout discarded because the document changed');
         return;
       }
       const operations: Operation[] = [];
@@ -4011,7 +4095,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
       setCamera(fitCamera(buildSceneDescription(liveSession.document, { pageId: activePageId }), viewport));
     } catch (error) {
       if (derivationRef.current === controller) {
-        setStatus(error instanceof Error ? error.message : 'Automatic layout failed');
+        reportProblem(error instanceof Error ? error.message : 'Automatic layout failed');
       }
     } finally {
       if (derivationRef.current === controller) {
@@ -4036,7 +4120,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
     const requestId = ++beautyRequest.current;
     const source = liveSession.document;
     if (!Object.values(source.nodes).some((node) => node.pageId === activePageId && source.layers[node.layerId]?.visible)) {
-      setStatus('Add shapes before running Beauty Pass');
+      reportProblem('Add shapes before running Beauty Pass');
       return;
     }
     setBeautyOpen(true);
@@ -4182,11 +4266,11 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
   const addNode = useCallback(
     (item: ShapePaletteItem, worldPosition?: InteractionPoint): string | undefined => {
       if (activePage === undefined || activeLayerId === undefined) {
-        setStatus('Create a visible page layer before adding a shape');
+        reportProblem('Create a visible page layer before adding a shape');
         return undefined;
       }
       if (document.layers[activeLayerId]?.locked === true) {
-        setStatus('Unlock the active layer before adding a shape');
+        reportProblem('Unlock the active layer before adding a shape');
         return undefined;
       }
       const { kind } = item;
@@ -4199,7 +4283,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
             : 'style.fabric';
       const styleId = document.styles[preferredStyle] === undefined ? styleIds[0] : preferredStyle;
       if (styleId === undefined) {
-        setStatus('This document has no style available for a new shape');
+        reportProblem('This document has no style available for a new shape');
         return undefined;
       }
       const id = nextEntityId(document, `node.${kind}`);
@@ -4306,12 +4390,12 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
         currentDocument.nodes[fromNodeId] === undefined ||
         currentDocument.nodes[toNodeId] === undefined
       ) {
-        setStatus('Choose two different shapes on the active page');
+        reportProblem('Choose two different shapes on the active page');
         return;
       }
       const layer = currentDocument.layers[activeLayerId];
       if (layer?.locked === true) {
-        setStatus('Unlock the active layer before adding a connector');
+        reportProblem('Unlock the active layer before adding a connector');
         return;
       }
       const styleId = Object.values(currentDocument.styles)
@@ -4319,7 +4403,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
         .sort((left, right) => compareIds(left.id, right.id))[0]?.id ??
         Object.keys(currentDocument.styles).sort(compareIds)[0];
       if (styleId === undefined) {
-        setStatus('This document has no style available for a connector');
+        reportProblem('This document has no style available for a connector');
         return;
       }
       const envelope = createConnectorTransaction(currentDocument, {
@@ -4334,7 +4418,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
       });
       const edgeId = envelope.ops.find((operation) => operation.op === 'create_edge')?.edge.id;
       if (edgeId === undefined) {
-        setStatus('Unable to prepare connector operations');
+        reportProblem('Unable to prepare connector operations');
         return;
       }
       commit(
@@ -4567,47 +4651,91 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
   );
 
   const pasteClipboard = useCallback(
-    (offset: InteractionPoint) => {
-      if (clipboard === null || activePage === undefined || activeLayerId === undefined) {
-        setStatus('Nothing is available to paste');
+    async (payload: ClipboardPayload | null, offset: InteractionPoint): Promise<void> => {
+      if (payload === null || activePage === undefined || activeLayerId === undefined) {
+        reportProblem('Nothing is available to paste. Copy shapes in OpenChart first.');
         return;
       }
-      if (document.layers[activeLayerId]?.locked === true) {
-        setStatus('Unlock the active layer before pasting');
+      if (liveSession.document.layers[activeLayerId]?.locked === true) {
+        reportProblem('Unlock the active layer before pasting');
         return;
       }
-      const existingIds: Readonly<Record<string, unknown>> = {
-        ...document.nodes,
-        ...document.ports,
-        ...document.edges,
-      };
-      const reservedIds = new Set<string>();
-      const paste = createPasteTransaction(document, clipboard, {
-        txId: nextTransactionId('paste'),
-        pageId: activePage.id,
-        layerId: activeLayerId,
-        offset,
-        allocateId: (_kind, sourceId) => allocateCopyId(existingIds, reservedIds, sourceId),
-        allocateUid: () => makeUid(),
-      });
-      commit(
-        paste.envelope,
-        `Pasted ${paste.envelope.ops.filter((op) => op.op === 'create_edge' || (op.op === 'create_node' && op.node.data.connectorAnchor !== true)).length} assets`,
-        {
-          scopeId: null,
-          selectedIds: [
-            ...paste.pastedRootNodeIds.filter((id) => !paste.envelope.ops.some((op) => op.op === 'create_node' && op.node.id === id && op.node.data.connectorAnchor === true)),
-            ...paste.envelope.ops.flatMap((op) => op.op === 'create_edge' ? [op.edge.id] : []),
-          ],
-        },
-      );
+      try {
+        // Another window can copy icons from libraries this one has not loaded.
+        const loaded = shapeCatalog?.listShapeLibraries().map((library) => library.id) ?? [];
+        const missing = documentDecorativeLibraryIds(payload).filter((id) => !loaded.includes(id));
+        const catalog = missing.length === 0 ? shapeCatalog : await loadShapeCatalog([...loaded, ...missing]);
+        const resolveShape = catalog?.resolveLibraryShape ?? resolveBuiltinLibraryShape;
+        for (const node of Object.values(payload.nodes)) {
+          const shape = node.data.shape as { readonly libraryId?: unknown; readonly entryId?: unknown } | undefined;
+          if (shape !== undefined && !resolveShape(String(shape.libraryId), String(shape.entryId)).ok) {
+            throw new Error(`The copied shape ${String(shape.entryId)} is not available in this version`);
+          }
+        }
+        const current = liveSession.document;
+        const copied = selectionBounds(payload.rootNodeIds, payload.frames);
+        const view = { width: viewport.width / camera.zoom, height: viewport.height / camera.zoom };
+        const visible = copied === undefined || (
+          copied.x + offset.x < camera.x + view.width && copied.x + offset.x + copied.width > camera.x &&
+          copied.y + offset.y < camera.y + view.height && copied.y + offset.y + copied.height > camera.y);
+        const inPlace = offset.x === 0 && offset.y === 0;
+        const reservedIds = new Set<string>();
+        const existingIds: Readonly<Record<string, unknown>> = { ...current.nodes, ...current.ports, ...current.edges };
+        const paste = createPasteTransaction(current, payload, {
+          txId: nextTransactionId('paste'),
+          pageId: activePage.id,
+          layerId: activeLayerId,
+          offset: visible || inPlace ? offset : {
+            x: Math.round(camera.x + view.width / 2 - copied.x - copied.width / 2),
+            y: Math.round(camera.y + view.height / 2 - copied.y - copied.height / 2),
+          },
+          allocateId: (_kind, sourceId) => allocateCopyId(existingIds, reservedIds, sourceId),
+          allocateUid: () => makeUid(),
+        });
+        if (catalog !== undefined) setShapeCatalog(catalog);
+        const count = paste.envelope.ops.filter((op) => op.op === 'create_edge' || (op.op === 'create_node' && op.node.data.connectorAnchor !== true)).length;
+        commit(
+          paste.envelope,
+          `Pasted ${count} object${count === 1 ? '' : 's'}`,
+          {
+            scopeId: null,
+            selectedIds: [
+              ...paste.pastedRootNodeIds.filter((id) => !paste.envelope.ops.some((op) => op.op === 'create_node' && op.node.id === id && op.node.data.connectorAnchor === true)),
+              ...paste.envelope.ops.flatMap((op) => op.op === 'create_edge' ? [op.edge.id] : []),
+            ],
+          },
+        );
+      } catch (error: unknown) {
+        reportProblem(error instanceof Error ? error.message : 'The copied objects could not be pasted');
+      }
     },
-    [activeLayerId, activePage, clipboard, commit, document, nextTransactionId, selection.scopeId],
+    [activeLayerId, activePage, camera, commit, liveSession, nextTransactionId, shapeCatalog, viewport],
   );
+
+  /** Toolbar and menu paste have no clipboard event, so they ask for the system clipboard. */
+  const pasteFromSystem = useCallback(async (offset: InteractionPoint): Promise<void> => {
+    let payload: ClipboardPayload | null = clipboard;
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text.length > 0) payload = parseClipboardPayload(text) ?? null;
+    } catch {
+      // Clipboard access was denied. Objects copied in this window still paste.
+    }
+    await pasteClipboard(payload, offset);
+  }, [clipboard, pasteClipboard]);
+
+  const copySelection = useCallback((): string | undefined => {
+    const ids = selection.selectedIds.filter((id) => document.nodes[id] !== undefined || document.edges[id] !== undefined);
+    if (ids.length === 0) return undefined;
+    const payload = createAssetClipboardPayload(document, ids, frames, scene.connectors ?? []);
+    setClipboard(payload);
+    setStatus(`Copied ${ids.length} object${ids.length === 1 ? '' : 's'}`);
+    return JSON.stringify(payload);
+  }, [document, frames, scene.connectors, selection.selectedIds, setStatus]);
 
   const createGroup = useCallback(() => {
     if (selection.selectedIds.length < 2 || activePage === undefined || activeLayerId === undefined) {
-      setStatus('Select at least two objects to group');
+      reportProblem('Select at least two objects to group');
       return;
     }
     const selected = selection.selectedIds.filter((id) => document.nodes[id] !== undefined);
@@ -4652,7 +4780,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
   const ungroupSelection = useCallback(() => {
     const groupIds = selection.selectedIds.filter((id) => document.nodes[id]?.group !== undefined);
     if (groupIds.length === 0) {
-      setStatus('Select a group to ungroup');
+      reportProblem('Select a group to ungroup');
       return;
     }
     const childIds: string[] = [];
@@ -4683,7 +4811,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
   const alignSelection = useCallback(
     (direction: 'up' | 'right' | 'down' | 'left') => {
       if (selection.selectedIds.length < 2) {
-        setStatus('Select at least two objects to align');
+        reportProblem('Select at least two objects to align');
         return;
       }
       const referenceId = selection.selectedIds.at(-1);
@@ -4745,7 +4873,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
     (mode: DistributionMode) => {
       const preview = distributeSelectionPreview(document, frames, selection.selectedIds, mode);
       if (preview === undefined) {
-        setStatus('Select at least three shapes to distribute');
+        reportProblem('Select at least three shapes to distribute');
         return;
       }
       commitTransform(
@@ -4822,7 +4950,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
         { txId: nextTransactionId('text-style') },
       );
       if (envelope === undefined) {
-        setStatus('Select an object to format its text');
+        reportProblem('Select an object to format its text');
         return;
       }
       commit(envelope, 'Text style updated');
@@ -4839,7 +4967,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
         { txId: nextTransactionId('shape-style') },
       );
       if (envelope === undefined) {
-        setStatus(selectedNodeIds.length === 0 ? 'Select one or more shapes to style' : 'Selection already has that style');
+        reportProblem(selectedNodeIds.length === 0 ? 'Select one or more shapes to style' : 'Selection already has that style');
         return;
       }
       commit(envelope, message);
@@ -4856,7 +4984,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
         { txId: nextTransactionId('connector-style') },
       );
       if (envelope === undefined) {
-        setStatus(selectedEdgeIds.length === 0 ? 'Select one or more connectors to style' : 'Selection already has that style');
+        reportProblem(selectedEdgeIds.length === 0 ? 'Select one or more connectors to style' : 'Selection already has that style');
         return;
       }
       commit(envelope, message);
@@ -5151,6 +5279,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
       readonly document: OpenChartDocument;
       readonly path?: string;
       readonly browserName?: string;
+      readonly recoveryId?: string;
     }): Promise<void> => {
       const libraryIds = documentDecorativeLibraryIds(opened.document);
       const openedCatalog = libraryIds.length === 0 ? shapeCatalog : await loadShapeCatalog([
@@ -5173,7 +5302,8 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
       setDerivationBusy(false);
       documentPathRef.current = opened.path;
       setDocumentPath(opened.path);
-      setSavedDocument(nextEngine.document);
+      setSavedDocument(opened.recoveryId === undefined ? nextEngine.document : null);
+      if (opened.recoveryId !== undefined) setRecoveryId(opened.recoveryId);
       setBrowserSaveName(opened.browserName);
       setActivePageId(pageId);
       setSelection(createSelectionState());
@@ -5183,7 +5313,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
       setStyleSourceId(null);
       setTool('select');
       setCamera(fitCamera(nextScene, viewport));
-      setOutputOpen(false);
+      setFileOpen(false);
       transactionCounter.current = 0;
     },
     [shapeCatalog, liveSession, viewport],
@@ -5191,7 +5321,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
 
   const openDocument = useCallback(async (): Promise<void> => {
     if (fileBusy || derivationBusy) {
-      setStatus(derivationBusy ? 'Wait for layout or Beauty Pass to finish' : 'A file operation is already running');
+      reportProblem(derivationBusy ? 'Wait for layout or Beauty Pass to finish' : 'A file operation is already running');
       return;
     }
     if (documentDirty && !window.confirm('Discard unsaved changes and open another document?')) {
@@ -5210,7 +5340,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
       await replaceEditorDocument(opened);
       setStatus(`Opened ${displayFilename(opened.path)}`);
     } catch (error: unknown) {
-      setStatus(error instanceof Error ? error.message : String(error));
+      reportProblem(error instanceof Error ? error.message : String(error));
     } finally {
       setFileBusy(false);
     }
@@ -5224,7 +5354,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
         await replaceEditorDocument({ document: opened, browserName: file.name });
         setStatus(`Opened ${file.name}`);
       } catch (error: unknown) {
-        setStatus(error instanceof Error ? error.message : String(error));
+        reportProblem(error instanceof Error ? error.message : String(error));
       } finally {
         setFileBusy(false);
       }
@@ -5235,7 +5365,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
   const importOpenChartDocument = useCallback(
     async (file: File): Promise<void> => {
       if (activePage === undefined || activeLayerId === undefined) {
-        setStatus('Create a visible page layer before importing');
+        reportProblem('Create a visible page layer before importing');
         return;
       }
       setFileBusy(true);
@@ -5254,10 +5384,10 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
             { scopeId: selection.scopeId, selectedIds: imported.nodeIds },
           )
         ) {
-          setOutputOpen(false);
+          setFileOpen(false);
         }
       } catch (error: unknown) {
-        setStatus(error instanceof Error ? error.message : 'The OpenChart document could not be imported');
+        reportProblem(error instanceof Error ? error.message : 'The OpenChart document could not be imported');
       } finally {
         setFileBusy(false);
       }
@@ -5277,7 +5407,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
         );
         setBrowserSaveName(filename);
         setSavedDocument(document);
-        setOutputOpen(false);
+        setFileOpen(false);
         setStatus(`Saved ${filename}`);
         return;
       }
@@ -5296,11 +5426,11 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
           documentPathRef.current = savedPath;
           setDocumentPath(savedPath);
           setSavedDocument(currentDocument);
-          setOutputOpen(false);
+          setFileOpen(false);
           setStatus(`Saved ${displayFilename(savedPath)}`);
         });
       } catch (error: unknown) {
-        setStatus(error instanceof Error ? error.message : String(error));
+        reportProblem(error instanceof Error ? error.message : String(error));
       } finally {
         setFileBusy(false);
       }
@@ -5318,7 +5448,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
         try {
           commitTransform(translateSelection(document, frames, nodeIds, { x, y }));
         } catch {
-          setStatus('Show the hidden layer before nudging its shapes');
+          reportProblem('Show the hidden layer before nudging its shapes');
         }
       };
       switch (commandId) {
@@ -5348,6 +5478,8 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
             setShortcutOpen(false);
           } else if (outputOpen) {
             setOutputOpen(false);
+          } else if (fileOpen) {
+            setFileOpen(false);
           } else if (preferencesOpen) {
             setPreferencesOpen(false);
           } else if (templateOpen) {
@@ -5373,10 +5505,10 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
           setShortcutOpen((open) => !open);
           return;
         case 'zoom-in':
-          setCamera((current) => ({ ...current, zoom: clamp(current.zoom * 1.15, 0.1, 4) }));
+          setCamera((current) => zoomCameraAt(current, current.zoom * 1.15, { x: viewport.width / 2, y: viewport.height / 2 }));
           return;
         case 'zoom-out':
-          setCamera((current) => ({ ...current, zoom: clamp(current.zoom / 1.15, 0.1, 4) }));
+          setCamera((current) => zoomCameraAt(current, current.zoom / 1.15, { x: viewport.width / 2, y: viewport.height / 2 }));
           return;
         case 'zoom-reset':
           setCamera(fitCamera(scene, viewport));
@@ -5394,7 +5526,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
             }));
             setStatus('Undid last transaction');
           } else {
-            setStatus(result.diagnostics[0]?.message ?? 'Nothing to undo');
+            reportProblem(result.diagnostics[0]?.message ?? 'Nothing to undo');
           }
           return;
         }
@@ -5411,7 +5543,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
             }));
             setStatus('Redid last transaction');
           } else {
-            setStatus(result.diagnostics[0]?.message ?? 'Nothing to redo');
+            reportProblem(result.diagnostics[0]?.message ?? 'Nothing to redo');
           }
           return;
         }
@@ -5451,31 +5583,28 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
         case 'fine-nudge-left':
           nudge(-1, 0);
           return;
-        case 'copy':
-          {
-            const nodeIds = selection.selectedIds.filter((id) => document.nodes[id] !== undefined || document.edges[id] !== undefined);
-            if (nodeIds.length > 0) {
-              setClipboard(createAssetClipboardPayload(document, nodeIds, frames, scene.connectors ?? []));
-              setStatus(`Copied ${nodeIds.length} object${nodeIds.length === 1 ? '' : 's'}`);
-            }
-          }
+        case 'copy': {
+          const text = copySelection();
+          if (text !== undefined) void navigator.clipboard?.writeText(text).catch(() => undefined);
           return;
+        }
         case 'paste':
-          pasteClipboard({ x: 24, y: 24 });
+          void pasteFromSystem({ x: 24, y: 24 });
           return;
         case 'paste-in-place':
-          pasteClipboard({ x: 0, y: 0 });
+          void pasteFromSystem({ x: 0, y: 0 });
           return;
         case 'cut':
         case 'delete-selection': {
           const edgeIds = selection.selectedIds.filter((id) => document.edges[id] !== undefined);
           const nodeIds = selection.selectedIds.filter((id) => document.nodes[id] !== undefined);
           if (edgeIds.length === 0 && nodeIds.length === 0) {
-            setStatus('Nothing selected to delete');
+            reportProblem('Nothing selected to delete');
             return;
           }
           if (commandId === 'cut') {
-            setClipboard(createAssetClipboardPayload(document, [...nodeIds, ...edgeIds], frames, scene.connectors ?? []));
+            const text = copySelection();
+            if (text !== undefined) void navigator.clipboard?.writeText(text).catch(() => undefined);
           }
           commit(
             {
@@ -5499,7 +5628,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
                 activeLayerId !== undefined &&
                 document.layers[activeLayerId]?.locked === true
               ) {
-                setStatus('Unlock the active layer before duplicating');
+                reportProblem('Unlock the active layer before duplicating');
                 return;
               }
               const payload = createClipboardPayload(document, nodeIds, frames);
@@ -5593,7 +5722,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
         }
         case 'link':
           if (selectedNode === undefined) {
-            setStatus('Select an object before adding a link');
+            reportProblem('Select an object before adding a link');
           } else {
             setLinkEditor({
               id: selectedNode.id,
@@ -5617,7 +5746,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
             .map((id) => document.edges[id])
             .filter((edge): edge is Edge => edge !== undefined);
           if (edges.length === 0) {
-            setStatus('Select one or more connectors to re-route');
+            reportProblem('Select one or more connectors to re-route');
             return;
           }
           const ops: Operation[] = edges.map((edge) => {
@@ -5654,7 +5783,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
             .map((id) => document.edges[id])
             .filter((edge): edge is Edge => edge !== undefined);
           if (edges.length === 0) {
-            setStatus('Select one or more connectors to change routing');
+            reportProblem('Select one or more connectors to change routing');
             return;
           }
           const avoidObstacles = edges.some(
@@ -5768,7 +5897,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
           const command: CommandDefinition | undefined = WINDOWS_COMMANDS.find(
             (candidate) => candidate.id === commandId,
           );
-          setStatus(command?.available === false ? command.unavailableReason ?? 'Command unavailable' : `${command?.label ?? commandId} is not wired yet`);
+          reportProblem(command?.available === false ? command.unavailableReason ?? 'Command unavailable' : `${command?.label ?? commandId} is not wired yet`);
         }
       }
     },
@@ -5797,7 +5926,8 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
       openDocument,
       pages,
       pageMenuOpen,
-      pasteClipboard,
+      copySelection,
+      pasteFromSystem,
       persistPreferences,
       preferences,
       preferencesOpen,
@@ -5811,6 +5941,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
       shapeManagerOpen,
       styleSourceId,
       outputOpen,
+      fileOpen,
       templateOpen,
       ungroupSelection,
       updateTextStyle,
@@ -5818,6 +5949,36 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
     ],
   );
   commandDispatcher.current = executeCommand;
+
+  const appRef = useRef<HTMLElement>(null);
+  const clipboardHandler = useRef<(event: ClipboardEvent) => void>(() => undefined);
+  clipboardHandler.current = (event) => {
+    const target = event.target;
+    if (
+      appRef.current?.checkVisibility() !== true || editing !== null ||
+      (target instanceof HTMLElement && target.closest('input, textarea, [contenteditable="true"]') !== null) ||
+      window.document.querySelector('[role="dialog"][aria-modal="true"]') !== null
+    ) return;
+    if (event.type === 'paste') {
+      const text = event.clipboardData?.getData('text/plain') ?? '';
+      event.preventDefault();
+      void pasteClipboard(text.length === 0 ? clipboard : parseClipboardPayload(text) ?? null, { x: 24, y: 24 });
+      return;
+    }
+    // Text selected outside the canvas, such as an error message, copies normally.
+    if (window.getSelection()?.isCollapsed === false) return;
+    const text = copySelection();
+    if (text === undefined) return;
+    event.preventDefault();
+    event.clipboardData?.setData('text/plain', text);
+    if (event.type === 'cut') executeCommand('cut');
+  };
+  useEffect(() => {
+    const listener = (event: ClipboardEvent): void => clipboardHandler.current(event);
+    const types = ['copy', 'cut', 'paste'] as const;
+    for (const type of types) window.addEventListener(type, listener);
+    return () => { for (const type of types) window.removeEventListener(type, listener); };
+  }, []);
 
   useEffect(() => {
     if (!desktopRuntime) return;
@@ -5832,7 +5993,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
         })
         .catch((error: unknown) => {
           if (!cancelled) {
-            setStatus(`MCP host unavailable: ${error instanceof Error ? error.message : String(error)}`);
+            reportProblem(`MCP host unavailable: ${error instanceof Error ? error.message : String(error)}`);
           }
         });
     }, 0);
@@ -5950,6 +6111,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
     if (
       !beautyOpen &&
       !outputOpen &&
+      !fileOpen &&
       !preferencesOpen &&
       !templateOpen &&
       !shortcutOpen &&
@@ -5987,7 +6149,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
     };
     window.document.addEventListener('keydown', keepFocusInside);
     return () => window.document.removeEventListener('keydown', keepFocusInside);
-  }, [beautyOpen, linkEditor, outputOpen, preferencesOpen, shapeManagerOpen, shortcutOpen, templateOpen]);
+  }, [beautyOpen, fileOpen, linkEditor, outputOpen, preferencesOpen, shapeManagerOpen, shortcutOpen, templateOpen]);
 
   useEffect(() => {
     const selectionStale = (id: string): boolean => {
@@ -6186,7 +6348,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
     const baseSource = document.layers[sourceLayerIds[0] ?? ''];
     const baseLayerId = layerMap.get(sourceLayerIds[0] ?? '');
     if (baseSource === undefined || baseLayerId === undefined) {
-      setStatus('The source page has no valid base layer');
+      reportProblem('The source page has no valid base layer');
       return;
     }
     const nodeReserved = new Set<string>();
@@ -6330,7 +6492,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
 
   const deleteActivePage = (): void => {
     if (activePage === undefined || pages.length <= 1) {
-      setStatus('A document must keep at least one page');
+      reportProblem('A document must keep at least one page');
       return;
     }
     const currentIndex = pages.findIndex((page) => page.id === activePage.id);
@@ -6418,7 +6580,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
       );
       setOutputOpen(false);
     } catch (error: unknown) {
-      setStatus(error instanceof Error ? error.message : 'The diagram could not be exported');
+      reportProblem(error instanceof Error ? error.message : 'The diagram could not be exported');
     } finally {
       setExportBusy(false);
     }
@@ -6430,22 +6592,22 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
       setStatus('Print preview opened');
       setOutputOpen(false);
     } catch (error: unknown) {
-      setStatus(error instanceof Error ? error.message : 'Print preview could not be opened');
+      reportProblem(error instanceof Error ? error.message : 'Print preview could not be opened');
     }
   };
 
   const chooseTemplate = async (templateId: StarterTemplateId | 'blank'): Promise<void> => {
     if (activePage === undefined || activeLayerId === undefined) {
-      setStatus('Create a visible page layer before applying a starter');
+      reportProblem('Create a visible page layer before applying a starter');
       return;
     }
     if (templateId === 'blank') {
       if (activePage.layerIds.some((id) => document.layers[id]?.locked === true)) {
-        setStatus('Unlock all page layers before clearing the canvas');
+        reportProblem('Unlock all page layers before clearing the canvas');
         return;
       }
     } else if (document.layers[activeLayerId]?.locked === true) {
-      setStatus('Unlock the active layer before applying a template');
+      reportProblem('Unlock the active layer before applying a template');
       return;
     }
     try {
@@ -6482,11 +6644,33 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
         setTemplateOpen(false);
       }
     } catch (error: unknown) {
-      setStatus(error instanceof Error ? error.message : 'Starter template could not be applied');
+      reportProblem(error instanceof Error ? error.message : 'Starter template could not be applied');
     }
   };
 
   const shortcutResults = searchCommands(shortcutQuery);
+  const clipboardCommands: readonly ContextMenuCommand[] = [{ id: 'cut' }, { id: 'copy' }, { id: 'paste' }];
+  const contextCommands: readonly (readonly ContextMenuCommand[])[] = selection.selectedIds.length === 0
+    ? [
+        [{ id: 'paste' }, { id: 'select-all' }],
+        [{ id: 'zoom-reset', label: 'Fit diagram' }, { id: 'find' }, { id: 'show-shortcuts', label: 'Shortcuts' }],
+      ]
+    : selectedNodes.length === 0
+      ? [
+          clipboardCommands,
+          [{ id: 'reroute-selection', label: 'Re-route' }, { id: 'toggle-obstacle-avoidance' }],
+          [{ id: 'delete-selection', label: 'Delete' }],
+        ]
+      : [
+          [...clipboardCommands, { id: 'duplicate' }],
+          selectedNode === undefined ? [] : [{ id: 'edit-text' }, { id: 'link' }],
+          [
+            ...(selectedNodes.length > 1 ? [{ id: 'group' }] : []),
+            ...(selectedNodes.some((node) => node.group !== undefined) ? [{ id: 'ungroup' }] : []),
+          ],
+          [{ id: 'bring-front' }, { id: 'bring-forward' }, { id: 'send-backward' }, { id: 'send-back' }],
+          [{ id: 'delete-selection', label: 'Delete' }],
+        ];
   const saveStateLabel = documentDirty
     ? 'Unsaved changes'
     : documentPath !== undefined
@@ -6496,32 +6680,9 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
         : 'Saved to downloads';
 
   return (
-    <main className={`oc-app${inspectorOpen ? ' oc-inspector-open' : ''}${preferences.gridVisible ? '' : ' oc-grid-hidden'}`} aria-label="OpenChart diagram editor"
-      onCopy={(event) => {
-        if (event.target instanceof HTMLElement && event.target.closest('input, textarea, [contenteditable="true"]')) return;
-        const ids = selection.selectedIds.filter((id) => document.nodes[id] !== undefined || document.edges[id] !== undefined);
-        if (ids.length === 0) return;
-        const payload = createAssetClipboardPayload(document, ids, frames, scene.connectors ?? []);
-        event.preventDefault();
-        event.clipboardData.setData('text/plain', JSON.stringify(payload));
-        setClipboard(payload); setStatus(`Copied ${ids.length} objects`);
-      }}
-      onCut={(event) => {
-        if (event.target instanceof HTMLElement && event.target.closest('input, textarea, [contenteditable="true"]')) return;
-        const ids = selection.selectedIds.filter((id) => document.nodes[id] !== undefined || document.edges[id] !== undefined);
-        if (ids.length === 0) return;
-        event.preventDefault();
-        event.clipboardData.setData('text/plain', JSON.stringify(createAssetClipboardPayload(document, ids, frames, scene.connectors ?? [])));
-        executeCommand('cut');
-      }}
-      onPaste={(event) => {
-        if (event.target instanceof HTMLElement && event.target.closest('input, textarea, [contenteditable="true"]')) return;
-        if (clipboard === null) return;
-        event.preventDefault(); pasteClipboard({ x: 24, y: 24 });
-      }}>
-
+    <main className={`oc-app${inspectorOpen ? ' oc-inspector-open' : ''}${preferences.gridVisible ? '' : ' oc-grid-hidden'}`} aria-label="OpenChart diagram editor" ref={appRef}>
       <header className="oc-topbar">
-        <OpenChartBrand />
+        <OpenChartBrand onHome={onHome} />
         <div className="oc-document-title">
           <input
             aria-label="Document title"
@@ -6711,7 +6872,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
           {selectedNodes.length > 1 ? <button type="button" className="oc-format-trigger" onClick={() => executeCommand('group')}>Group</button> : null}
           {selectedNodes.some((node) => node.group !== undefined) ? <button type="button" className="oc-format-trigger" onClick={() => executeCommand('ungroup')}>Ungroup</button> : null}
           <button type="button" className="oc-format-trigger" disabled={selectedNodes.length === 0 && selectedEdges.length === 0} onClick={() => executeCommand('copy')}>Copy</button>
-          <button type="button" className="oc-format-trigger" disabled={clipboard === null} onClick={() => executeCommand('paste')}>Paste</button>
+          <button type="button" className="oc-format-trigger" onClick={() => executeCommand('paste')}>Paste</button>
           <span className="oc-toolbar-divider" />
           <button type="button" onClick={() => executeCommand('undo')} title="Undo (Ctrl+Z)"><Icon src={arrowCounterClockwiseIcon} size={17} /></button>
           <button type="button" onClick={() => executeCommand('redo')} title="Redo (Ctrl+Y)"><Icon src={arrowClockwiseIcon} size={17} /></button>
@@ -6784,7 +6945,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
         <button type="button" className="is-active" title="Shapes panel" aria-pressed="true"><Icon src={shapesIcon} /></button>
         <button type="button" title="Open templates" onClick={() => setTemplateOpen(true)}><Icon src={layoutIcon} /></button>
         <button type="button" title="Open layers" onClick={() => { setInspectorTab('layers'); setInspectorOpen(true); }}><Icon src={stackIcon} /></button>
-        <button type="button" title="Open file and export" onClick={() => setOutputOpen(true)}><Icon src={fileIcon} /></button>
+        <button type="button" title="File and preferences" onClick={() => setFileOpen(true)}><Icon src={fileIcon} /></button>
       </nav>
 
       <aside className="oc-shape-rail" aria-label="Shape library">
@@ -6993,6 +7154,13 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
       </aside>
 
       <section className="oc-workspace">
+        {desktopRuntime ? (
+          <RecoveryNotice onRestore={async (recovered, id) => {
+            if (documentDirty && !window.confirm('Discard unsaved changes and open the recovered diagram?')) return false;
+            await replaceEditorDocument({ document: recovered, recoveryId: id });
+            return true;
+          }} />
+        ) : null}
         {items.length === 0 ? (
           <div className="oc-empty-canvas">
             <Icon src={flowArrowIcon} size={32} />
@@ -7017,6 +7185,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
           tool={tool}
           editing={editing}
           shapeDragActive={draggedShape !== null}
+          onContextMenu={setContextMenu}
           onShapeDrop={(point) => {
             if (draggedShape !== null) {
               addNode(draggedShape, point);
@@ -7639,6 +7808,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
           <button type="button" className="oc-page-settings" onClick={() => setPageMenuOpen((open) => !open)} title="Page settings"><Icon src={dotsThreeIcon} size={17} /></button>
         </div>
         <div className="oc-status">
+          {statusVisible && status.tone === 'info' ? <span className="oc-status-message" title={status.text}>{status.text}</span> : null}
           {selection.selectedIds.length > 0 ? <span>{selection.selectedIds.length} selected</span> : null}
           {selection.scopeId !== null ? <span className="oc-scope">Inside {selection.scopeId}</span> : null}
         </div>
@@ -7650,9 +7820,26 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
         </div>
       </footer>
 
+      {contextMenu !== null ? (
+        <ContextMenu
+          key={`${contextMenu.x}:${contextMenu.y}`}
+          x={contextMenu.x}
+          y={contextMenu.y}
+          groups={contextCommands}
+          onSelect={executeCommand}
+          onClose={() => setContextMenu((current) => current === contextMenu ? null : current)}
+        />
+      ) : null}
+
       <div className="oc-visually-hidden" role="status" aria-live="polite" aria-atomic="true">
-        {status}
+        {status.text}
       </div>
+      {statusVisible && status.tone === 'problem' ? (
+        <div className="oc-toast" key={status.key}>
+          <span>{status.text}</span>
+          <button type="button" aria-label="Dismiss message" onClick={() => setStatusVisible(false)}><Icon src={xIcon} size={14} /></button>
+        </div>
+      ) : null}
       <input
         ref={openDocumentInputRef}
         className="oc-visually-hidden"
@@ -7678,19 +7865,16 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
         }}
       />
 
-      {outputOpen ? (
+      {fileOpen ? (
         <div className="oc-command-backdrop" role="presentation" onPointerDown={(event) => {
           if (event.target === event.currentTarget) {
-            setOutputOpen(false);
+            setFileOpen(false);
           }
         }}>
-          <section className="oc-output-dialog" role="dialog" aria-modal="true" aria-labelledby="oc-output-title">
+          <section className="oc-output-dialog" role="dialog" aria-modal="true" aria-labelledby="oc-file-title">
             <div className="oc-command-header">
-              <div>
-                <span>LOCAL DOCUMENT</span>
-                <h2 id="oc-output-title">Open, save, import, and export</h2>
-              </div>
-              <button type="button" onClick={() => setOutputOpen(false)} aria-label="Close export and print">Esc</button>
+              <h2 id="oc-file-title">File</h2>
+              <button type="button" onClick={() => setFileOpen(false)} aria-label="Close file">Esc</button>
             </div>
             <div className="oc-modal-body">
               <div className="oc-setting-row oc-file-row">
@@ -7703,7 +7887,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
                   </small>
                 </span>
                 <div className="oc-file-buttons">
-                  <button type="button" disabled={fileBusy || derivationBusy} onClick={() => void openDocument()}>Open…</button>
+                  <button type="button" autoFocus disabled={fileBusy || derivationBusy} onClick={() => void openDocument()}>Open…</button>
                   <button type="button" disabled={fileBusy} onClick={() => void saveDocument(false)}>
                     {desktopRuntime && documentPath !== undefined ? 'Save' : 'Save…'}
                   </button>
@@ -7720,6 +7904,27 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
                   </button>
                 </div>
               </div>
+            </div>
+            <div className="oc-modal-actions">
+              <button type="button" onClick={() => { setFileOpen(false); setPreferencesOpen(true); }}>Preferences</button>
+              <button type="button" onClick={() => { setFileOpen(false); setOutputOpen(true); }}>Export…</button>
+            </div>
+          </section>
+        </div>
+      ) : null}
+
+      {outputOpen ? (
+        <div className="oc-command-backdrop" role="presentation" onPointerDown={(event) => {
+          if (event.target === event.currentTarget) {
+            setOutputOpen(false);
+          }
+        }}>
+          <section className="oc-output-dialog" role="dialog" aria-modal="true" aria-labelledby="oc-output-title">
+            <div className="oc-command-header">
+              <h2 id="oc-output-title">Export</h2>
+              <button type="button" onClick={() => setOutputOpen(false)} aria-label="Close export and print">Esc</button>
+            </div>
+            <div className="oc-modal-body">
               <label className="oc-setting-row">
                 <span><strong>Download format</strong><small>Uses the same scene shown on the canvas.</small></span>
                 <select
@@ -7759,8 +7964,6 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
               </p>
             </div>
             <div className="oc-modal-actions">
-              <button type="button" onClick={() => { setOutputOpen(false); setTemplateOpen(true); }}>Templates</button>
-              <button type="button" onClick={() => { setOutputOpen(false); setPreferencesOpen(true); }}>Preferences</button>
               <button type="button" onClick={() => void printDiagram()}>Print</button>
               <button type="button" className="is-primary" disabled={exportBusy} onClick={() => void exportDiagram()}>
                 {exportBusy ? 'Exporting…' : `Download ${preferences.exportFormat.toUpperCase()}`}
@@ -8070,11 +8273,11 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
                 try {
                   const parsed = new URL(value);
                   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-                    setStatus('Links must use HTTP or HTTPS');
+                    reportProblem('Links must use HTTP or HTTPS');
                     return;
                   }
                 } catch {
-                  setStatus('Enter a complete HTTP or HTTPS URL');
+                  reportProblem('Enter a complete HTTP or HTTPS URL');
                   return;
                 }
               }
@@ -8102,7 +8305,7 @@ export function OpenChartEditor({ initialDocument, initialFilename, initialShape
             </label>
             <div className="oc-link-actions">
               <button type="button" disabled={safeHttpUrl(linkEditor.value) === undefined}
-                onClick={() => { void openExternalLink(linkEditor.value).catch((error: unknown) => setStatus(String(error))); }}>Open link</button>
+                onClick={() => { void openExternalLink(linkEditor.value).catch((error: unknown) => reportProblem(String(error))); }}>Open link</button>
               <button type="button" onClick={() => setLinkEditor(null)}>Cancel</button>
               <button type="submit">Apply link</button>
             </div>

@@ -4,7 +4,7 @@ import northstarInput from '../../../examples/northstar-integration.openchart.js
 import { validateDocument } from '@openchart/ir';
 
 import { OpenChartEditor } from '../src/index.js';
-import { canvasDropWorldPoint, resolveFrames } from '../src/openchart-editor.js';
+import { canvasDropWorldPoint, resolveFrames, zoomCameraAt } from '../src/openchart-editor.js';
 import { buildSceneDescription } from '@openchart/scene';
 import { renderSceneToSvg } from '@openchart/serialize';
 import { parseDesktopDocument } from '../src/desktop-file.js';
@@ -95,6 +95,15 @@ describe('OpenChart application shell', () => {
     expect(
       canvasDropWorldPoint(410, 260, { left: 50, top: 80 }, { x: 100, y: -20, zoom: 2 }),
     ).toEqual({ x: 280, y: 70 });
+  });
+
+  it('keeps the chosen screen point still while zooming, including at the zoom limits', () => {
+    const camera = { x: 100, y: -20, zoom: 2 };
+    for (const zoom of [3, 100, 0.001]) {
+      const next = zoomCameraAt(camera, zoom, { x: 400, y: 300 });
+      expect(next.x + 400 / next.zoom).toBeCloseTo(300);
+      expect(next.y + 300 / next.zoom).toBeCloseTo(130);
+    }
   });
 
   it('validates editable desktop documents before replacing the live editor', () => {

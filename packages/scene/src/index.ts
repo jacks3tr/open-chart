@@ -1,5 +1,6 @@
 import { isConnectorAnchor } from '@openchart/ir';
 import { sceneItemsBounds } from './bounds.js';
+import { firstOutlinePoint } from './outline.js';
 export { boundsForItem, boundsForRect, sceneItemsBounds } from './bounds.js';
 import {
   catmullRomToCubicSegments,
@@ -287,6 +288,8 @@ export interface SceneConnectorAnchor extends ScenePoint {
 
 type Side = SceneConnectorAnchor['side'];
 type Anchor = SceneConnectorAnchor;
+
+type RoutedEdgeMode = SceneConnectorGeometry['mode'];
 
 interface RoutedEdge {
   readonly edge: Edge;
@@ -954,6 +957,38 @@ function buildPortAnchors(
     }
   }
   return anchors;
+}
+
+/** Moves a bounding-box anchor along its side normal onto the painted outline. */
+function outlineAnchor(anchor: Anchor, bounds: Bounds, item: SceneItem | undefined): Anchor {
+  if (item === undefined) return anchor;
+  const rotated = item.type === 'group' && item.transform !== undefined;
+  // Rotated shapes can extend past their unrotated bounds, so start the search outside both.
+  const start = offsetPoint(anchor, rotated ? Math.hypot(bounds.width, bounds.height) : 0.5);
+  // Sparse figures such as actors have no edge near the side; keep their bounding-box anchor.
+  const depth = (anchor.side === 'north' || anchor.side === 'south' ? bounds.height : bounds.width) * 0.45;
+  const point = firstOutlinePoint(item, start, offsetPoint(anchor, -depth));
+  if (point === undefined || Math.hypot(point.x - anchor.x, point.y - anchor.y) < 0.75) return anchor;
+  return { ...point, side: anchor.side };
+}
+
+function isInsideBounds(point: ScenePoint, bounds: Bounds): boolean {
+  return point.x >= bounds.x && point.x <= bounds.x + bounds.width &&
+    point.y >= bounds.y && point.y <= bounds.y + bounds.height;
+}
+
+/** Extends a routed end from the bounding box to the outline without changing the route around it. */
+function extendRouteStart(
+  points: readonly ScenePoint[],
+  target: Anchor,
+  mode: RoutedEdgeMode,
+): readonly ScenePoint[] {
+  const [first, second] = points;
+  if (first === undefined || second === undefined || (first.x === target.x && first.y === target.y)) return points;
+  const vector = sideVector(target.side);
+  const collinear = Math.abs((second.x - target.x) * vector.y - (second.y - target.y) * vector.x) < 1e-6;
+  const end = { x: target.x, y: target.y };
+  return mode === 'orthogonal' && !collinear ? [end, ...points] : [end, ...points.slice(1)];
 }
 
 function nodeCenter(bounds: Bounds): ScenePoint {
@@ -2482,6 +2517,51 @@ export function buildSceneDescription(
     canvasWidth,
     canvasHeight,
   );
+  const renderedLeaves = new Map<string, SceneGroup>();
+  const renderLeafNode = (node: Node): SceneGroup | undefined => {
+    const existing = renderedLeaves.get(node.id);
+    if (existing !== undefined) return existing;
+    const bounds = boundsByNode.get(node.id);
+    const style = stylesByNode.get(node.id);
+    if (bounds === undefined || style === undefined) return undefined;
+    const href = safeHttpUrl(node.data.link);
+    const rotation = finiteOrUndefined(document.layout.overrides[node.id]?.rotation) ?? 0;
+    const rendered = renderLibraryNode(
+      node,
+      bounds,
+      style,
+      options.shapeResolver ?? resolveBuiltinLibraryShape,
+    ) ?? renderNode(node, bounds, style);
+    const group: SceneGroup = {
+      ...rendered,
+      ...(href === undefined ? {} : { href }),
+      ...(rotation % 360 === 0 ? {} : {
+        transform: {
+          rotation,
+          origin: {
+            x: bounds.x + bounds.width / 2,
+            y: bounds.y + bounds.height / 2,
+          },
+        },
+      }),
+    };
+    renderedLeaves.set(node.id, group);
+    return group;
+  };
+  const visibleNodesById = new Map(nodes.map((node) => [node.id, node]));
+  const outlineAnchors = new Map<Anchor, Anchor>();
+  const outlineAnchorFor = (port: Port, anchor: Anchor): Anchor => {
+    const existing = outlineAnchors.get(anchor);
+    if (existing !== undefined) return existing;
+    const node = visibleNodesById.get(port.nodeId);
+    const bounds = boundsByNode.get(port.nodeId);
+    const resolved = node === undefined || bounds === undefined || isConnectorAnchor(node) ||
+      node.container !== undefined || node.group !== undefined
+      ? anchor
+      : outlineAnchor(anchor, bounds, renderLeafNode(node));
+    outlineAnchors.set(anchor, resolved);
+    return resolved;
+  };
   const edgeGroups: SceneGroup[] = [];
   const routedEdges: RoutedEdge[] = [];
   const routesByEdgeId = new Map<string, RoutedEdge>();
@@ -2522,10 +2602,15 @@ export function buildSceneDescription(
         bounds.id !== fromPort.nodeId && bounds.id !== toPort.nodeId);
     }
     const layout = document.layout.edgeOverrides?.[edge.id];
+    const fromBounds = boundsByNode.get(fromPort.nodeId);
+    const toBounds = boundsByNode.get(toPort.nodeId);
+    const outlineFrom = outlineAnchorFor(fromPort, from);
+    const outlineTo = outlineAnchorFor(toPort, to);
+    // Route between bounding boxes so bends stay outside the shapes, then extend to the outlines.
     const route = routeEdge(
       edge,
-      from,
-      to,
+      fromBounds !== undefined && isInsideBounds(outlineFrom, fromBounds) ? from : outlineFrom,
+      toBounds !== undefined && isInsideBounds(outlineTo, toBounds) ? to : outlineTo,
       layout,
       options.routingStrategy ?? 'document',
       obstacles,
@@ -2534,13 +2619,18 @@ export function buildSceneDescription(
       edgeGroups.push(renderRouteDiagnostic(edge, from, route.diagnostic));
       continue;
     }
+    const points = extendRouteStart(
+      extendRouteStart(route.points, outlineFrom, route.mode).toReversed(),
+      outlineTo,
+      route.mode,
+    ).toReversed();
     const routed: RoutedEdge = {
       edge,
       style,
-      points: route.points,
+      points,
       commands: pathCommands(
         route.mode,
-        route.points,
+        points,
         edge.routing?.cornerRadius ?? 9,
       ),
     };
@@ -2549,9 +2639,9 @@ export function buildSceneDescription(
     connectorGeometries.push({
       edgeId: edge.id,
       mode: route.mode,
-      from,
-      to,
-      points: route.points,
+      from: outlineFrom,
+      to: outlineTo,
+      points,
       commands: routed.commands,
     });
     edgeGroups.push(renderEdge(routed, layout));
@@ -2567,10 +2657,9 @@ export function buildSceneDescription(
       })),
   );
   const jumpGroups = renderConnectorJumps(crossings, routesByEdgeId);
-  const nodesById = new Map(nodes.map((node) => [node.id, node]));
   const childIdsByGroup = new Map<string, string[]>();
   for (const node of nodes) {
-    if (node.parentId === undefined || nodesById.get(node.parentId)?.group === undefined) {
+    if (node.parentId === undefined || visibleNodesById.get(node.parentId)?.group === undefined) {
       continue;
     }
     const childIds = childIdsByGroup.get(node.parentId) ?? [];
@@ -2599,7 +2688,7 @@ export function buildSceneDescription(
     }
     if (node.group !== undefined) {
       const children = (childIdsByGroup.get(node.id) ?? [])
-        .map((childId) => nodesById.get(childId))
+        .map((childId) => visibleNodesById.get(childId))
         .filter((child): child is Node => child !== undefined)
         .sort((left, right) => compareNodePaintOrder(document, left, right))
         .map(renderHierarchyNode)
@@ -2615,32 +2704,14 @@ export function buildSceneDescription(
       };
     }
     if (node.container === undefined) {
-      const rendered = renderLibraryNode(
-        node,
-        bounds,
-        style,
-        options.shapeResolver ?? resolveBuiltinLibraryShape,
-      ) ?? renderNode(node, bounds, style);
-      const group = href === undefined ? rendered : { ...rendered, href };
-      return rotation % 360 === 0
-        ? group
-        : {
-            ...group,
-            transform: {
-              rotation,
-              origin: {
-                x: bounds.x + bounds.width / 2,
-                y: bounds.y + bounds.height / 2,
-              },
-            },
-          };
+      return renderLeafNode(node);
     }
     const container = containerLayout.containers[node.id];
     if (container === undefined) {
       throw new Error(`Container reconciliation omitted container ${JSON.stringify(node.id)}`);
     }
     const children = container.childIds
-      .map((childId) => nodesById.get(childId))
+      .map((childId) => visibleNodesById.get(childId))
       .filter((child): child is Node => child !== undefined)
       .sort((left, right) => compareNodePaintOrder(document, left, right))
       .map(renderHierarchyNode)

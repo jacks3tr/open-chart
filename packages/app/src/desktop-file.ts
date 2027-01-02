@@ -5,7 +5,10 @@ import { validateDocument, type OpenChartDocument } from '@openchart/ir';
 import { safeHttpUrl } from '@openchart/scene';
 import { exportDocumentToOpenChartCode, parseOpenChartCode } from '@openchart/serialize';
 
-export async function guardDesktopClose(isDirty: () => boolean): Promise<() => void> {
+export async function guardDesktopClose(
+  isDirty: () => boolean,
+  onDiscard: () => Promise<void>,
+): Promise<() => void> {
   const window = getCurrentWindow();
   let asking = false;
   return window.onCloseRequested(async (event) => {
@@ -16,7 +19,11 @@ export async function guardDesktopClose(isDirty: () => boolean): Promise<() => v
     try {
       if (await confirm('Discard unsaved changes and close OpenChart?', {
         title: 'Unsaved changes', kind: 'warning', okLabel: 'Discard and close', cancelLabel: 'Keep editing',
-      })) await window.destroy();
+      })) {
+        // Closing must still work when browser storage is unavailable.
+        await onDiscard().catch(() => undefined);
+        await window.destroy();
+      }
     } finally { asking = false; }
   });
 }

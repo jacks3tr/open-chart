@@ -127,6 +127,36 @@ describe('buildSceneDescription', () => {
     ]);
   });
 
+  it.each([
+    ['flowchart.decision', 50, 0],
+    ['flowchart.data', 0, 0.07],
+    ['flowchart.manual-input', 0, 0.02],
+  ] as const)('ends connectors on the painted outline of %s', (entryId, quarterTurnInset, minimumInset) => {
+    const parsed = validateDocument(JSON.parse(readFileSync(fixturePath, 'utf8')));
+    if (!parsed.ok) throw new Error('Invalid fixture');
+    const document = structuredClone(parsed.document);
+    const edge = Object.values(document.edges)[0]!;
+    const target = document.ports[edge.toPortId]!;
+    const source = document.ports[edge.fromPortId]!;
+    document.edges = { [edge.id]: { ...edge, routing: { mode: 'orthogonal' } } };
+    document.ports = { [source.id]: { ...source, side: 'east' }, [target.id]: { ...target, side: 'west' } };
+    document.nodes[target.nodeId]!.data = { shape: { libraryId: 'flowchart', entryId } };
+    document.layout.edgeOverrides = {};
+    document.layout.overrides[source.nodeId] = { x: 100, y: 500, width: 100, height: 100 };
+    document.layout.overrides[target.nodeId] = { x: 600, y: 300, width: 200, height: 100 };
+    const inset = (rotation: number) => {
+      document.layout.overrides[target.nodeId]!.rotation = rotation;
+      const connector = buildSceneDescription(document).connectors![0]!;
+      expect(connector.points.at(-1)).toEqual({ x: connector.to.x, y: connector.to.y });
+      expect(connector.to.y).toBe(350);
+      return (connector.to.x - 600) / 200;
+    };
+    expect(inset(0)).toBeGreaterThanOrEqual(minimumInset);
+    expect(inset(0)).toBeLessThan(0.2);
+    // A quarter turn swaps the 200 and 100 pixel axes, so the west outline moves inward.
+    if (quarterTurnInset > 0) expect(inset(90) * 200).toBeCloseTo(quarterTurnInset, 0);
+  });
+
   it('does not assemble or normalize every obstacle for each fast preview edge', () => {
     const parsed = validateDocument(JSON.parse(readFileSync(fixturePath, 'utf8')));
     if (!parsed.ok) throw new Error('Invalid fixture');

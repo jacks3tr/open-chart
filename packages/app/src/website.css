@@ -232,7 +232,7 @@
   align-items:center
 }
 .web-template-meta small {
-  font-size:10px;
+  font-size:11px;
   text-transform:uppercase;
   letter-spacing:1.3px;
   color:#8191a7
@@ -291,7 +291,7 @@
   padding:11px 10px;
   border:1px solid #e4eaf2;
   border-radius:6px;
-  font-size:10px;
+  font-size:11px;
   letter-spacing:.7px;
   color:#6b819d
 }
@@ -426,16 +426,6 @@
 
 
 .web-actions { display: flex; gap: 10px; flex-wrap: wrap; }
-
-.web-editor .oc-topbar > .oc-brand {
-  display: none;
-}
-.web-editor .oc-topbar {
-  grid-template-columns: minmax(180px, 1fr) auto auto;
-}
-.web-editor .oc-document-title {
-  border-left: 0;
-}
 
 .web-diagram {
   padding: 20px 24px;

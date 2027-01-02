@@ -4,6 +4,7 @@ import type {
   Node,
   OpenChartDocument,
   Port,
+  Style,
 } from '@openchart/ir';
 import { ID_PATTERN, UID_PATTERN } from '@openchart/ir';
 import type { Operation, OperationEnvelope } from '@openchart/ops';
@@ -27,6 +28,8 @@ export interface ClipboardPayload {
   readonly edges: Readonly<Record<string, Edge>>;
   readonly frames: Readonly<Record<string, ClipboardFrame>>;
   readonly edgeLayouts?: Readonly<Record<string, EdgeLayoutOverride>>;
+  /** Styles used by the copied objects, so they survive a paste into another document. */
+  readonly styles?: Readonly<Record<string, Style>>;
 }
 
 export interface PasteOptions {
@@ -35,7 +38,7 @@ export interface PasteOptions {
   readonly layerId: string;
   readonly offset: { readonly x: number; readonly y: number };
   readonly allocateId: (kind: ClipboardEntityKind, sourceId: string) => string;
-  readonly allocateUid: (kind: ClipboardEntityKind, sourceUid: string) => string;
+  readonly allocateUid: (kind: ClipboardEntityKind | 'style', sourceUid: string) => string;
 }
 
 export interface PasteTransactionResult {
@@ -160,6 +163,11 @@ export function createClipboardPayload(
       edges[id] = clone(edge);
     }
   }
+  const styles: Record<string, Style> = {};
+  for (const { styleId } of [...Object.values(nodes), ...Object.values(edges)]) {
+    const style = document.styles[styleId];
+    if (style !== undefined) styles[styleId] = clone(style);
+  }
   return {
     version: 1,
     rootNodeIds: roots,
@@ -168,7 +176,28 @@ export function createClipboardPayload(
     edges,
     frames: clipboardFrames,
     edgeLayouts: Object.fromEntries(Object.keys(edges).flatMap((id) => document.layout.edgeOverrides?.[id] === undefined ? [] : [[id, clone(document.layout.edgeOverrides[id])]])),
+    styles,
   };
+}
+
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Recognizes copied OpenChart objects in clipboard text. Operations validate the entities on paste. */
+export function parseClipboardPayload(text: string): ClipboardPayload | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  return isRecord(value) && value.version === 1 && Array.isArray(value.rootNodeIds) &&
+    [value.nodes, value.ports, value.edges, value.frames].every((record) =>
+      isRecord(record) && Object.values(record).every(isRecord)) &&
+    [value.edgeLayouts, value.styles].every((record) => record === undefined || isRecord(record))
+    ? value as unknown as ClipboardPayload
+    : undefined;
 }
 
 export function createPasteTransaction(
@@ -295,6 +324,12 @@ export function createPasteTransaction(
     return depth === 0 ? compareIds(left, right) : depth;
   });
   const ops: Operation[] = [];
+  for (const [id, style] of Object.entries(payload.styles ?? {}).sort(([left], [right]) => compareIds(left, right))) {
+    if (document.styles[id] !== undefined) continue;
+    const uid = allocatedUids.has(style.uid) ? options.allocateUid('style', style.uid) : style.uid;
+    allocatedUids.add(uid);
+    ops.push({ op: 'create_style', style: { ...clone(style), id, uid } });
+  }
   for (const sourceId of orderedNodeIds) {
     const source = payload.nodes[sourceId];
     const id = idMaps.node.get(sourceId);

@@ -7,6 +7,7 @@ import {
   createClipboardPayload,
   createPasteStyleTransaction,
   createPasteTransaction,
+  parseClipboardPayload,
   type ClipboardEntityKind,
   type TransformFrame,
 } from '../src/index.js';
@@ -220,3 +221,27 @@ test('paste preserves paint order even when allocated IDs sort differently', () 
   expect(engine.document.layout.overrides['node.z.copy']!.zIndex)
     .toBeLessThan(engine.document.layout.overrides['node.a.copy']!.zIndex!);
 });
+
+test('clipboard text pastes into a document that lacks the copied styles', () => {
+  const source = documentFixture();
+  const text = JSON.stringify(createClipboardPayload(source, ['grouped'], frames));
+  const payload = parseClipboardPayload(text)!;
+  const styleIds = Object.keys(payload.styles!);
+  expect(styleIds.length).toBeGreaterThan(0);
+  const target: OpenChartDocument = {
+    ...documentFixture(), nodes: {}, ports: {}, edges: {}, styles: {}, layout: { ...source.layout, overrides: {} },
+  };
+  let nextUid = 100;
+  const paste = createPasteTransaction(target, payload, {
+    txId: 'tx.foreign', pageId: 'page.main', layerId: 'layer.main', offset: { x: 0, y: 0 },
+    allocateId: (_kind, id) => id, allocateUid: () => uid(nextUid++),
+  });
+  const engine = new OperationEngine(target);
+  expect(engine.apply(paste.envelope)).toMatchObject({ ok: true });
+  expect(Object.keys(engine.document.styles).sort()).toEqual(styleIds.sort());
+});
+
+test.each(['', 'plain text', '[]', '{"version":2}', '{"version":1,"rootNodeIds":[],"nodes":{"a":1},"ports":{},"edges":{},"frames":{}}'])(
+  'clipboard text %j is not treated as copied objects',
+  (text) => expect(parseClipboardPayload(text)).toBeUndefined(),
+);

@@ -12,6 +12,7 @@ import { OpenChartEditor, documentDecorativeLibraryIds } from './openchart-edito
 import { loadShapeCatalog, type LoadedShapeCatalog } from './lazy-features.js';
 import { createBlankInitialDocument } from './initial-document.js';
 import { readBrowserDocument } from './desktop-file.js';
+import { RecoveryNotice } from './recovery.js';
 import { STARTER_TEMPLATES, createStarterTemplateTransaction, type StarterTemplateDefinition } from './starter-templates.js';
 import './website.css';
 
@@ -30,7 +31,7 @@ function templateDocument(base: OpenChartDocument, template: StarterTemplateDefi
 }
 
 export function OpenChartWebsite({ base }: { base: OpenChartDocument }) {
-  const [active, setActive] = useState<{ document: OpenChartDocument; filename?: string; catalog?: LoadedShapeCatalog }>();
+  const [active, setActive] = useState<{ document: OpenChartDocument; filename?: string; catalog?: LoadedShapeCatalog; recoveryId?: string }>();
   const [home, setHome] = useState(true);
   const [session, setSession] = useState(0);
   const [category, setCategory] = useState('All templates');
@@ -41,20 +42,22 @@ export function OpenChartWebsite({ base }: { base: OpenChartDocument }) {
     return { template, document, preview: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(renderDocumentToSvg(document))}` };
   }), [base]);
 
-  async function open(document: OpenChartDocument, filename?: string) {
-    if (active && !window.confirm('Start another diagram? Download your current work first if you want to keep it.')) return;
+  async function open(document: OpenChartDocument, filename?: string, recoveryId?: string): Promise<boolean> {
+    if (active && !window.confirm('Start another diagram? Download your current work first if you want to keep it.')) return false;
     try {
       const libraries = documentDecorativeLibraryIds(document);
       const catalog = libraries.length === 0 ? undefined : await loadShapeCatalog(libraries);
-      setActive({ document, ...(filename === undefined ? {} : { filename }), ...(catalog === undefined ? {} : { catalog }) });
+      setActive({ document, ...(filename === undefined ? {} : { filename }), ...(catalog === undefined ? {} : { catalog }), ...(recoveryId === undefined ? {} : { recoveryId }) });
       setSession((value) => value + 1); setHome(false); setError('');
+      return true;
     } catch (reason: unknown) {
       setError(reason instanceof Error ? reason.message : 'Unable to open this file.');
+      return false;
     }
   }
 
   return <div className="web-shell" onKeyDownCapture={home ? (event) => event.stopPropagation() : undefined}>
-    <header className="web-header">
+    <header className="web-header" hidden={!home}>
       <button className="web-brand" onClick={() => setHome(true)} aria-label="OpenChart home"><img src="/openchart.svg" alt="" />OpenChart</button>
       <nav aria-label="Website navigation"><a href="https://github.com/jacks3tr/open-chart" target="_blank" rel="noreferrer">GitHub <Icon src={arrow} /></a></nav>
     </header>
@@ -65,6 +68,7 @@ export function OpenChartWebsite({ base }: { base: OpenChartDocument }) {
         if (selected) void readBrowserDocument(selected).then((document) => open(document, selected.name)).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Unable to open this file.'));
       }} />
       {error && <p role="alert" className="web-error">{error}</p>}
+      {home && <RecoveryNotice onRestore={(document, recoveryId) => open(document, undefined, recoveryId)} />}
       {active && <button className="web-resume" onClick={() => setHome(false)}>Your diagram is still open. <strong>Return to editor →</strong></button>}
       <section className="web-diagram" aria-labelledby="flow-example-title">
         <h2 id="flow-example-title">From thought to flow</h2>
@@ -84,6 +88,6 @@ export function OpenChartWebsite({ base }: { base: OpenChartDocument }) {
       <section className="web-export" aria-labelledby="export-title"><div className="web-export-icon"><Icon src={download} /></div><div><h2 id="export-title">Export</h2><p>Download from the editor. Save as JSON to edit later.</p></div><div className="web-formats">{['SVG', 'PNG', 'PDF', 'PPTX', 'JSON'].map((format) => <span key={format}><Icon src={file} />{format}</span>)}</div></section>
 
     </main>
-    {active && <div className="web-editor" hidden={home}><OpenChartEditor key={session} initialDocument={active.document} {...(active.filename === undefined ? {} : { initialFilename: active.filename })} {...(active.catalog === undefined ? {} : { initialShapeCatalog: active.catalog })} /></div>}
+    {active && <div className="web-editor" hidden={home}><OpenChartEditor key={session} initialDocument={active.document} {...(active.filename === undefined ? {} : { initialFilename: active.filename })} {...(active.catalog === undefined ? {} : { initialShapeCatalog: active.catalog })} {...(active.recoveryId === undefined ? {} : { recoveryId: active.recoveryId })} onHome={() => setHome(true)} /></div>}
   </div>;
 }
